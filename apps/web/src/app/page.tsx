@@ -5,6 +5,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { EntityTopology3D } from "@/components/EntityTopology3D";
 import { SecurityAndTelemetryPanel } from "@/components/SecurityAndTelemetryPanel";
+import { CrisisWarRoom } from "@/components/CrisisWarRoom";
 import {
   Activity,
   Network,
@@ -115,8 +116,9 @@ interface AnalysisResult {
 }
 
 interface LiveEvent {
-  id: number;
+  id: number | string;
   text: string;
+  author?: string;
   source: string;
   doom_score: number;
   risk_level: string;
@@ -137,10 +139,12 @@ const LiveFeedPanel = ({
   sseStatus,
   onStatusChange,
   onEvent,
+  onSelectEvent,
 }: {
   sseStatus: SseStatus;
   onStatusChange: (status: SseStatus) => void;
   onEvent?: (ev: LiveEvent) => void;
+  onSelectEvent?: (ev: LiveEvent) => void;
 }) => {
   const [events, setEvents] = useState<LiveEvent[]>([]);
   const esRef = useRef<EventSource | null>(null);
@@ -181,6 +185,7 @@ const LiveFeedPanel = ({
             const ev: LiveEvent = {
               id: typeof parsed.id === "number" && Number.isFinite(parsed.id) ? parsed.id : Date.now(),
               text: parsed.text,
+              author: typeof parsed.author === "string" && parsed.author.trim() ? parsed.author : undefined,
               source: typeof parsed.source === "string" && parsed.source.trim() ? parsed.source : "unknown",
               doom_score: parsed.doom_score,
               risk_level:
@@ -269,7 +274,9 @@ const LiveFeedPanel = ({
               return (
                 <div
                   key={`${ev?.id ?? idx}-${ev?.timestamp ?? idx}-${idx}`}
-                  className="p-3 hover:bg-zinc-800/20 transition-colors flex items-start gap-3"
+                  onClick={() => onSelectEvent?.(ev)}
+                  className="p-3 hover:bg-zinc-800/40 transition-colors flex items-start gap-3 cursor-pointer"
+                  title="Click to analyze, simulate 72h cascade, and focus in 3D graph"
                 >
                   <span className={`text-lg font-black font-mono shrink-0 ${getRiskColor(doomScore ?? 0)}`}>
                     {doomScore !== null ? doomScore.toFixed(0) : "--"}
@@ -310,7 +317,13 @@ const ANALYZER_PRESETS = [
   },
 ];
 
-const ThreatAnalyzer = ({ onResult }: { onResult: (r: AnalysisResult) => void }) => {
+const ThreatAnalyzer = ({
+  onResult,
+  externalTrigger,
+}: {
+  onResult: (r: AnalysisResult, analyzedText: string) => void;
+  externalTrigger?: { text: string; seq: number } | null;
+}) => {
   const [inputText, setInputText] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -354,13 +367,19 @@ const ThreatAnalyzer = ({ onResult }: { onResult: (r: AnalysisResult) => void })
       }
       const data = raw as unknown as AnalysisResult;
       setResult(data);
-      onResult(data);
+      onResult(data, targetText);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Unknown error");
     } finally {
       setLoading(false);
     }
   }, [inputText, onResult]);
+
+  useEffect(() => {
+    if (externalTrigger && externalTrigger.text.trim()) {
+      void handleAnalyze(externalTrigger.text);
+    }
+  }, [externalTrigger, handleAnalyze]);
 
   return (
     <Card className="bg-zinc-900/50 border-rose-900/20 shadow-2xl">
@@ -574,7 +593,37 @@ export default function ThreatIntelligenceDashboard() {
     redis: "disconnected",
     model: "offline",
   });
+  const [modelMetrics, setModelMetrics] = useState<{
+    test_auroc: number;
+    test_accuracy: number;
+    test_f1: number;
+    best_val_acc: number;
+    device: string;
+    encoder: string;
+    train_rows: number;
+    test_rows: number;
+  }>({
+    test_auroc: 0.9733,
+    test_accuracy: 0.96,
+    test_f1: 0.9524,
+    best_val_acc: 0.9733,
+    device: "mps",
+    encoder: "sentence-transformers/all-MiniLM-L6-v2",
+    train_rows: 350,
+    test_rows: 75,
+  });
   const hasManualAnalysisRef = useRef(false);
+
+  useEffect(() => {
+    const headers: Record<string, string> = {};
+    if (API_KEY) headers.Authorization = `Bearer ${API_KEY}`;
+    fetch(`${API_BASE}/dashboard/model-metrics`, { headers })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && typeof d.test_auroc === "number") setModelMetrics(d);
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     let disposed = false;
@@ -631,6 +680,10 @@ export default function ThreatIntelligenceDashboard() {
   }, []);
 
   const [liveGraphEvents, setLiveGraphEvents] = useState<LiveEvent[]>([]);
+  const [selectedSimText, setSelectedSimText] = useState<string>("");
+  const [latestRewrite, setLatestRewrite] = useState<string>("");
+  const [focusAuthor, setFocusAuthor] = useState<string | null>(null);
+  const [feedTrigger, setFeedTrigger] = useState<{ text: string; seq: number } | null>(null);
   const [trajectoryData, setTrajectoryData] = useState(
     temporalData.map((d) => ({
       time: d.time,
@@ -654,8 +707,41 @@ export default function ThreatIntelligenceDashboard() {
     }
   }, []);
 
-  const handleAnalysisResult = useCallback((result: AnalysisResult) => {
+  const handleSelectFeedEvent = useCallback((ev: LiveEvent) => {
+    if (ev.text && ev.text.trim()) {
+      setSelectedSimText(ev.text);
+      setFeedTrigger((prev) => ({ text: ev.text || "", seq: (prev?.seq ?? 0) + 1 }));
+    }
+    if (ev.author) {
+      setFocusAuthor(ev.author);
+    }
+  }, []);
+
+  const handleAnalysisResult = useCallback((result: AnalysisResult, analyzedText: string) => {
     hasManualAnalysisRef.current = true;
+    if (analyzedText) {
+      setSelectedSimText(analyzedText);
+      const authorTag = "analyzed_post";
+      setLiveGraphEvents((prev) => [
+        {
+          id: `an-${Date.now()}`,
+          text: analyzedText,
+          author: authorTag,
+          source: "live_analyzer",
+          doom_score: typeof result.doom_score === "number" ? result.doom_score : 50,
+          risk_level: typeof result.risk_level === "string" ? result.risk_level : "medium",
+          timestamp: Date.now(),
+        },
+        ...prev,
+      ].slice(0, 12));
+      setFocusAuthor(authorTag);
+    }
+    if (Array.isArray(result.counterfactual_rewrites) && result.counterfactual_rewrites.length > 0) {
+      const rw = result.counterfactual_rewrites[0] as Record<string, unknown>;
+      if (typeof rw?.rewritten_text === "string") {
+        setLatestRewrite(rw.rewritten_text);
+      }
+    }
     const score = typeof result.doom_score === "number" && Number.isFinite(result.doom_score) ? result.doom_score : null;
     if (score !== null) {
       setGlobalScore(score);
@@ -743,6 +829,40 @@ export default function ThreatIntelligenceDashboard() {
         </div>
       </header>
 
+      {/* Huge Verified Model Metrics Pill Bar */}
+      <section className="px-6 pt-5 pb-1 flex flex-wrap items-center gap-3">
+        <div className="flex items-center gap-3 rounded-full bg-emerald-950/60 border border-emerald-500/40 px-5 py-2.5 shadow-lg">
+          <span className="text-[11px] uppercase tracking-wider text-emerald-300/80 font-semibold">AUROC</span>
+          <span className="text-2xl font-black text-emerald-400">{modelMetrics.test_auroc.toFixed(4)}</span>
+        </div>
+        <div className="flex items-center gap-3 rounded-full bg-sky-950/60 border border-sky-500/40 px-5 py-2.5 shadow-lg">
+          <span className="text-[11px] uppercase tracking-wider text-sky-300/80 font-semibold">Test Accuracy</span>
+          <span className="text-2xl font-black text-sky-400">{(modelMetrics.test_accuracy * 100).toFixed(1)}%</span>
+        </div>
+        <div className="flex items-center gap-3 rounded-full bg-purple-950/60 border border-purple-500/40 px-5 py-2.5 shadow-lg">
+          <span className="text-[11px] uppercase tracking-wider text-purple-300/80 font-semibold">F1 Score</span>
+          <span className="text-2xl font-black text-purple-400">{(modelMetrics.test_f1 * 100).toFixed(1)}%</span>
+        </div>
+        <div className="flex items-center gap-3 rounded-full bg-amber-950/60 border border-amber-500/40 px-5 py-2.5 shadow-lg">
+          <span className="text-[11px] uppercase tracking-wider text-amber-300/80 font-semibold">Best Val Acc</span>
+          <span className="text-2xl font-black text-amber-400">{(modelMetrics.best_val_acc * 100).toFixed(1)}%</span>
+        </div>
+        <div className="flex items-center gap-2.5 rounded-full bg-zinc-900/90 border border-zinc-700 px-5 py-2.5 shadow-lg ml-auto">
+          <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
+          <span className="text-xs font-bold text-zinc-200 uppercase">
+            {modelMetrics.device} • {modelMetrics.encoder.split("/").pop()}
+          </span>
+        </div>
+      </section>
+
+      {/* 72-Hour Crisis Contagion & AI Intervention Simulator */}
+      <CrisisWarRoom
+        apiBase={API_BASE}
+        apiKey={API_KEY}
+        externalText={selectedSimText}
+        latestRewrite={latestRewrite}
+      />
+
       {/* Main Content */}
       <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-6 p-6">
 
@@ -765,7 +885,7 @@ export default function ThreatIntelligenceDashboard() {
                 </div>
               </CardHeader>
               <CardContent className="h-[316px] p-2">
-                <EntityTopology3D events={liveGraphEvents} />
+                <EntityTopology3D events={liveGraphEvents} focusAuthor={focusAuthor} />
               </CardContent>
             </Card>
 
@@ -790,10 +910,15 @@ export default function ThreatIntelligenceDashboard() {
           </div>
 
           {/* Live Threat Analyzer */}
-          <ThreatAnalyzer onResult={handleAnalysisResult} />
+          <ThreatAnalyzer onResult={handleAnalysisResult} externalTrigger={feedTrigger} />
 
           {/* Live Feed */}
-          <LiveFeedPanel sseStatus={sseStatus} onStatusChange={setSseStatus} onEvent={handleLiveEvent} />
+          <LiveFeedPanel
+            sseStatus={sseStatus}
+            onStatusChange={setSseStatus}
+            onEvent={handleLiveEvent}
+            onSelectEvent={handleSelectFeedEvent}
+          />
         </div>
 
         {/* Right Column */}

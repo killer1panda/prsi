@@ -258,7 +258,13 @@ function buildGraphData(events: TopologyEventInput[]): {
   };
 }
 
-export function EntityTopology3D({ events }: { events: TopologyEventInput[] }) {
+export function EntityTopology3D({
+  events,
+  focusAuthor,
+}: {
+  events: TopologyEventInput[];
+  focusAuthor?: string | null;
+}) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [mounted, setMounted] = useState(false);
   const [autoRotate, setAutoRotate] = useState(true);
@@ -280,6 +286,16 @@ export function EntityTopology3D({ events }: { events: TopologyEventInput[] }) {
   }, []);
 
   const graph = useMemo(() => buildGraphData(events), [events]);
+
+  useEffect(() => {
+    if (!focusAuthor) return;
+    const match = graph.nodes.find(
+      (n) => n.id === `user:${focusAuthor}` || n.label.toLowerCase().includes(focusAuthor.toLowerCase())
+    );
+    if (match) {
+      setSelectedId(match.id);
+    }
+  }, [focusAuthor, graph.nodes]);
 
   const selectedNode = useMemo(
     () => graph.nodes.find((n) => n.id === selectedId) || null,

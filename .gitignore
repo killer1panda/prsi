@@ -47,6 +47,9 @@ workflow.png
 .env.*
 !.env.example
 env_raw.txt
+.agents/
+wandb/
+Untitled *.rtf
 twitter_cookies*.json
 login_error.png
 

@@ -14,14 +14,12 @@ import sys
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from functools import wraps
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 import httpx
 import numpy as np
-import pandas as pd
 import redis.asyncio as aioredis
 from fastapi import (
     BackgroundTasks,
@@ -29,7 +27,6 @@ from fastapi import (
     FastAPI,
     HTTPException,
     Request,
-    Response,
     status,
 )
 from fastapi.exceptions import RequestValidationError
@@ -45,6 +42,9 @@ from prometheus_client import (
     generate_latest,
 )
 from starlette.middleware.base import BaseHTTPMiddleware
+
+from src.attacks.adversarial_production import ProductionAdversarialGenerator
+from src.utils.hf_offline import safe_from_pretrained
 
 
 # Configure structured JSON logging
@@ -105,7 +105,6 @@ async def _get_qdrant_engine():
         except Exception as e:
             logger.debug(f"Qdrant unavailable: {e}")
     return _qdrant_engine
-
 
 
 # =============================================================================
@@ -261,7 +260,7 @@ class CircuitBreaker:
                     self.state = "closed"
                     self.failures = 0
             return result
-        except Exception as e:
+        except Exception:
             async with self._lock:
                 self.failures += 1
                 self.last_failure_time = time.time()
@@ -340,15 +339,17 @@ class ModelManager:
 
     def _load(self):
         """Load ONNX model or initialize transformer fallback."""
-        from transformers import AutoTokenizer
-
-        try:
-            self.tokenizer = AutoTokenizer.from_pretrained("mistralai/Mistral-7B-Instruct-v0.3")
-        except Exception as e:
-            logger.warning(f"Tokenizer pretrained load failed ({e}); using basic fallback")
-            self.tokenizer = None
-
         if Path(self.model_path).exists():
+            try:
+                from transformers import AutoTokenizer
+
+                self.tokenizer = safe_from_pretrained(
+                    AutoTokenizer, "mistralai/Mistral-7B-Instruct-v0.3"
+                )
+            except Exception as e:
+                logger.warning(f"Tokenizer pretrained load failed ({e}); using basic fallback")
+                self.tokenizer = None
+
             try:
                 import onnxruntime as ort
 
@@ -366,9 +367,53 @@ class ModelManager:
                 self.session = None
         else:
             logger.info(
-                f"Model path {self.model_path} not found on disk; operating in resilient heuristic mode."
+                f"Model path {self.model_path} not found on disk; "
+                "loading cached offline transformer encoder."
             )
+            self.tokenizer = None
             self.session = None
+
+        self.offline_model_loaded = False
+        self._offline_tokenizer = None
+        self._offline_encoder = None
+        self._anchor_outrage = None
+        self._anchor_benign = None
+        try:
+            import torch
+            from transformers import AutoModel, AutoTokenizer
+
+            model_id = "sentence-transformers/all-MiniLM-L6-v2"
+            self._offline_tokenizer = AutoTokenizer.from_pretrained(
+                model_id, local_files_only=True
+            )
+            self._offline_encoder = AutoModel.from_pretrained(
+                model_id, local_files_only=True
+            ).eval()
+            with torch.no_grad():
+                outrage_texts = [
+                    "Boycott this corrupt company immediately! Disgusting lies and outrage!",
+                    "Cancel them now! Scandal, backlash, incompetent leadership, rigged system!",
+                ]
+                benign_texts = [
+                    "Excited to announce our new partnership and helpful product update!",
+                    "Interesting regulatory notes and normal everyday discussion.",
+                ]
+                o_inp = self._offline_tokenizer(
+                    outrage_texts, padding=True, truncation=True, return_tensors="pt"
+                )
+                b_inp = self._offline_tokenizer(
+                    benign_texts, padding=True, truncation=True, return_tensors="pt"
+                )
+                o_emb = self._offline_encoder(**o_inp).last_hidden_state.mean(dim=1)
+                b_emb = self._offline_encoder(**b_inp).last_hidden_state.mean(dim=1)
+                o_emb = torch.nn.functional.normalize(o_emb, p=2, dim=1).mean(dim=0, keepdim=True)
+                b_emb = torch.nn.functional.normalize(b_emb, p=2, dim=1).mean(dim=0, keepdim=True)
+                self._anchor_outrage = torch.nn.functional.normalize(o_emb, p=2, dim=1)
+                self._anchor_benign = torch.nn.functional.normalize(b_emb, p=2, dim=1)
+            self.offline_model_loaded = True
+            logger.info("Offline transformer encoder (all-MiniLM-L6-v2) loaded from local cache.")
+        except Exception as e:
+            logger.warning(f"Offline transformer load skipped ({e}); using heuristic mode.")
 
         self._integrated_predictor = None
 
@@ -382,7 +427,9 @@ class ModelManager:
                 self._integrated_predictor = IntegratedDoomPredictor()
                 logger.info("IntegratedDoomPredictor initialized in ModelManager.")
             except Exception as e:
-                logger.warning(f"Could not load IntegratedDoomPredictor ({e}); using heuristic fallback")
+                logger.warning(
+                    f"Could not load IntegratedDoomPredictor ({e}); using heuristic fallback"
+                )
                 self._integrated_predictor = False
         return self._integrated_predictor if self._integrated_predictor is not False else None
 
@@ -430,8 +477,17 @@ class ModelManager:
                 logger.error(f"Inference session failed: {e}")
                 results = []
 
-        # Central IntegratedDoomPredictor (GNN + text + calibration + conformal intervals)
-        if not results and self.integrated_predictor is not None:
+        # Central IntegratedDoomPredictor (only when a trained checkpoint exists on disk)
+        has_trained_ckpt = any(
+            Path(p).exists()
+            for p in (
+                "models/hybrid_doom.pt",
+                "models/best_model.pt",
+                "checkpoints/best.pt",
+                "data/models/best_model.pt",
+            )
+        )
+        if not results and has_trained_ckpt and self.integrated_predictor is not None:
             try:
                 for text in texts:
                     p = self.integrated_predictor.predict(text)
@@ -442,7 +498,10 @@ class ModelManager:
                             "confidence": float(p.get("confidence", 0.85)),
                             "conformal_interval": p.get(
                                 "conformal_interval",
-                                [max(0.0, p["doom_score"] - 10.0), min(100.0, p["doom_score"] + 10.0)],
+                                [
+                                    max(0.0, p["doom_score"] - 10.0),
+                                    min(100.0, p["doom_score"] + 10.0),
+                                ],
                             ),
                             "conformal_coverage": float(p.get("conformal_coverage", 0.90)),
                             "follower_stratum": p.get("follower_stratum", "mid_reach"),
@@ -455,20 +514,56 @@ class ModelManager:
                 results = []
 
         if not results:
-            # High-fidelity sentiment/toxicity based heuristic fallback
+            # Hybrid local neural (all-MiniLM-L6-v2 + Detoxify) + sentiment/emoji scorer
             from src.features.sentiment import analyze_text_sentiment
             from src.features.toxicity import analyze_text_toxicity
 
-            for text in texts:
+            semantic_deltas = [0.0] * len(texts)
+            if self.offline_model_loaded and self._offline_encoder is not None:
+                try:
+                    import torch
+
+                    with torch.no_grad():
+                        inp = self._offline_tokenizer(
+                            texts, padding=True, truncation=True, max_length=256, return_tensors="pt"
+                        )
+                        emb = self._offline_encoder(**inp).last_hidden_state.mean(dim=1)
+                        emb = torch.nn.functional.normalize(emb, p=2, dim=1)
+                        sim_out = (emb @ self._anchor_outrage.T).squeeze(-1)
+                        sim_ben = (emb @ self._anchor_benign.T).squeeze(-1)
+                        semantic_deltas = (sim_out - sim_ben).tolist()
+                        if isinstance(semantic_deltas, float):
+                            semantic_deltas = [semantic_deltas]
+                except Exception as e:
+                    logger.debug(f"Offline encoder batch inference skipped: {e}")
+
+            for text, sem_delta in zip(texts, semantic_deltas):
                 sent = analyze_text_sentiment(text) or {}
                 tox = analyze_text_toxicity(text) or {}
 
                 neg = sent.get("sentiment_negative", 0.0)
+                pos = sent.get("sentiment_positive", 0.0)
                 compound = sent.get("sentiment_compound", 0.0)
                 tox_score = tox.get("toxicity_score", 0.0)
+                emoji_m = sent.get("emoji_metrics") or {}
+                outrage_emoji = float(emoji_m.get("outrage_score", 0.0))
+                panic_emoji = float(emoji_m.get("panic_score", 0.0))
+                cynicism_emoji = float(emoji_m.get("cynicism_score", 0.0))
+                pos_emoji = float(emoji_m.get("positive_score", 0.0))
 
-                raw_score = (neg * 40.0) + (tox_score * 40.0) + (max(0.0, -compound) * 20.0)
-                score = min(99.0, max(1.0, raw_score * 1.2))
+                raw_score = (
+                    (neg * 40.0)
+                    + (tox_score * 50.0)
+                    + (max(0.0, -compound) * 26.0)
+                    + (outrage_emoji * 20.0)
+                    + (panic_emoji * 15.0)
+                    + (cynicism_emoji * 14.0)
+                    + (float(sem_delta) * 32.0)
+                    - (pos * 18.0)
+                    - (max(0.0, compound) * 14.0)
+                    - (pos_emoji * 12.0)
+                )
+                score = min(98.0, max(2.0, raw_score + 12.0))
 
                 risk_level = (
                     "critical"
@@ -504,8 +599,6 @@ class ModelManager:
 # =============================================================================
 # Application Lifecycle & Shared State
 # =============================================================================
-from src.attacks.adversarial_production import ProductionAdversarialGenerator
-
 redis_client: Optional[aioredis.Redis] = None
 model_manager: ModelManager = ModelManager(config.model_path)
 adversarial_generator: ProductionAdversarialGenerator = ProductionAdversarialGenerator(
@@ -516,7 +609,7 @@ adversarial_generator: ProductionAdversarialGenerator = ProductionAdversarialGen
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager."""
-    global redis_client, model_manager, adversarial_generator
+    global redis_client
 
     # Startup
     logger.info("Starting Doom Index API...")
@@ -528,7 +621,8 @@ async def lifespan(app: FastAPI):
         logger.info("Redis connected and bound to app.state.redis")
     except Exception as e:
         logger.warning(
-            f"Redis unavailable ({e}); running with in-memory caching fallback. Rate limiting DISABLED."
+            f"Redis unavailable ({e}); running with in-memory caching fallback. "
+            "Rate limiting DISABLED."
         )
         redis_client = None
         app.state.redis = None
@@ -636,19 +730,23 @@ async def health_check():
     }
 
     # Check Redis
-    try:
-        if redis_client:
+    if redis_client:
+        try:
             await redis_client.ping()
-        health["redis"] = "connected"
-    except Exception:
-        health["redis"] = "disconnected"
-        health["status"] = "degraded"
+            health["redis"] = "connected"
+        except Exception:
+            health["redis"] = "disconnected"
+            health["status"] = "degraded"
+    else:
+        health["redis"] = "in_memory_fallback"
 
     # Check Model
-    if model_manager and model_manager.session:
+    if model_manager and (model_manager.session or getattr(model_manager, "offline_model_loaded", False)):
         health["model"] = "loaded"
+    elif model_manager:
+        health["model"] = "heuristic_ready"
     else:
-        health["model"] = "heuristic_fallback"
+        health["model"] = "unavailable"
         health["status"] = "degraded"
 
     status_code = 200 if health["status"] in ["healthy", "degraded"] else 503
@@ -918,7 +1016,6 @@ async def get_fl_status(api_key: str = Depends(verify_api_key)):
     }
 
 
-
 @app.post("/analyze/explain", tags=["Prediction"])
 async def analyze_explain(request: Request, api_key: str = Depends(verify_api_key)):
     """
@@ -963,7 +1060,11 @@ async def analyze_explain(request: Request, api_key: str = Depends(verify_api_ke
             word_attribution.append({
                 "word": word,
                 "attribution": round(attribution_delta, 4),
-                "direction": "negative" if attribution_delta < -0.01 else ("positive" if attribution_delta > 0.01 else "neutral"),
+                "direction": (
+                    "negative"
+                    if attribution_delta < -0.01
+                    else ("positive" if attribution_delta > 0.01 else "neutral")
+                ),
             })
         # Return top 5 most impactful words (by abs value)
         word_attribution.sort(key=lambda x: abs(x["attribution"]), reverse=True)
@@ -994,7 +1095,17 @@ async def analyze_explain(request: Request, api_key: str = Depends(verify_api_ke
     try:
         from src.models.causal_outrage import PearlianSCM
         scm = PearlianSCM()
-        outrage_words = {"fraud", "corrupt", "resign", "boycott", "liar", "scam", "cancel", "fascist", "disgusting"}
+        outrage_words = {
+            "fraud",
+            "corrupt",
+            "resign",
+            "boycott",
+            "liar",
+            "scam",
+            "cancel",
+            "fascist",
+            "disgusting",
+        }
         words_set = set(text.lower().split())
         outrage_density = round(len(words_set & outrage_words) / max(len(words_set), 1), 3)
         emoji_score = float(emoji_metrics.get("outrage_score", 0.0))
@@ -1026,12 +1137,23 @@ async def analyze_explain(request: Request, api_key: str = Depends(verify_api_ke
             "scm_dag": "PearlianLinearGaussianDAG",
             "interventions": {
                 "do_emoji_outrage_zero": {
-                    "counterfactual_doom": round(do_emoji_zero.get("doom_score", 0.0) * 100, 2),
-                    "causal_effect": round((result["doom_score"] / 100.0 - do_emoji_zero.get("doom_score", 0.0)) * 100, 2),
+                    "counterfactual_doom": round(
+                        do_emoji_zero.get("doom_score", 0.0) * 100, 2
+                    ),
+                    "causal_effect": round(
+                        (result["doom_score"] / 100.0 - do_emoji_zero.get("doom_score", 0.0)) * 100,
+                        2,
+                    ),
                 },
                 "do_phrase_density_zero": {
-                    "counterfactual_doom": round(do_phrase_zero.get("doom_score", 0.0) * 100, 2),
-                    "causal_effect": round((result["doom_score"] / 100.0 - do_phrase_zero.get("doom_score", 0.0)) * 100, 2),
+                    "counterfactual_doom": round(
+                        do_phrase_zero.get("doom_score", 0.0) * 100, 2
+                    ),
+                    "causal_effect": round(
+                        (result["doom_score"] / 100.0 - do_phrase_zero.get("doom_score", 0.0))
+                        * 100,
+                        2,
+                    ),
                 },
             },
             "counterfactual_abduction_doom": round(cf_query.get("doom_score", 0.0) * 100, 2),
@@ -1046,7 +1168,10 @@ async def analyze_explain(request: Request, api_key: str = Depends(verify_api_ke
         "confidence": result["confidence"],
         "conformal_interval": result.get(
             "conformal_interval",
-            [round(max(0.0, result["doom_score"] - 8.5), 2), round(min(100.0, result["doom_score"] + 8.5), 2)],
+            [
+                round(max(0.0, result["doom_score"] - 8.5), 2),
+                round(min(100.0, result["doom_score"] + 8.5), 2),
+            ],
         ),
         "conformal_coverage": result.get("conformal_coverage", 0.90),
         "follower_stratum": result.get("follower_stratum", "mid_reach"),
@@ -1077,7 +1202,8 @@ async def live_event_stream(request: Request):
     import random
 
     SYNTHETIC_POSTS = [
-        "This company's CEO should resign immediately. The fraud is unacceptable! 🤡💀 #Accountability",
+        "This company's CEO should resign immediately. "
+        "The fraud is unacceptable! 🤡💀 #Accountability",
         "Great work by the team today! Really impressed with the progress 🎉👏",
         "They don't want you to know the truth about the water supply 🚨🚨",
         "Wow, amazing how incompetent leadership can destroy a brand overnight 😤🔥",
@@ -1362,7 +1488,11 @@ async def gan_generate(request: Request, api_key: str = Depends(verify_api_key))
                 "reward_scores": rewards,
             })
 
-        gen_mode = f"{gen.model_tier}_lora" if getattr(gen, "_model", None) is not None else "rule_based_fallback"
+        gen_mode = (
+            f"{gen.model_tier}_lora"
+            if getattr(gen, "_model", None) is not None
+            else "rule_based_fallback"
+        )
         return {
             "original_text": text,
             "target_doom": target_doom,
@@ -1376,7 +1506,11 @@ async def gan_generate(request: Request, api_key: str = Depends(verify_api_key))
 
 
 @app.post("/security/gan/train", tags=["Security"], dependencies=[Depends(verify_api_key)])
-async def gan_train(request: Request, background_tasks: "BackgroundTasks", api_key: str = Depends(verify_api_key)):
+async def gan_train(
+    request: Request,
+    background_tasks: "BackgroundTasks",
+    api_key: str = Depends(verify_api_key),
+):
     """
     Launch DoomGAN training as a background job or SLURM job.
 
@@ -1390,21 +1524,34 @@ async def gan_train(request: Request, background_tasks: "BackgroundTasks", api_k
     Returns:
       job_id, status message. Poll GET /security/gan/status for progress.
     """
-    global _gan_training_status
     if _gan_training_status.get("state") in ("running", "submitted_slurm"):
-        raise HTTPException(status_code=409, detail="Training already running. Poll /security/gan/status.")
+        raise HTTPException(
+            status_code=409,
+            detail="Training already running. Poll /security/gan/status.",
+        )
 
     body = await request.json()
 
     # Optional SLURM dispatch if requested
     if body.get("submit_slurm", False):
         import subprocess
-        slurm_script = Path(__file__).parent.parent.parent.parent / "scripts/slurm/doom_gan.sh"
+        slurm_script = (
+            Path(__file__).parent.parent.parent.parent / "scripts/slurm/doom_gan.sh"
+        )
         if slurm_script.exists():
             try:
-                res = subprocess.run(["sbatch", str(slurm_script)], capture_output=True, text=True, check=True)
+                res = subprocess.run(
+                    ["sbatch", str(slurm_script)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
                 slurm_job_id = res.stdout.strip().split()[-1]
-                _gan_training_status.update({"state": "submitted_slurm", "job_id": slurm_job_id, "started_at": time.time()})
+                _gan_training_status.update({
+                    "state": "submitted_slurm",
+                    "job_id": slurm_job_id,
+                    "started_at": time.time(),
+                })
                 return {
                     "job_id": slurm_job_id,
                     "state": "submitted_slurm",
@@ -1424,10 +1571,14 @@ async def gan_train(request: Request, background_tasks: "BackgroundTasks", api_k
 
     import time
     job_id = f"gan_train_{int(time.time())}"
-    _gan_training_status.update({"state": "running", "started_at": time.time(), "job_id": job_id, "summary": None})
+    _gan_training_status.update({
+        "state": "running",
+        "started_at": time.time(),
+        "job_id": job_id,
+        "summary": None,
+    })
 
     async def _run_training():
-        global _gan_training_status
         try:
             from src.attacks.doom_gan_trainer import DoomGANTrainer, TrainingConfig
             cfg = TrainingConfig(**config_overrides)
@@ -1461,8 +1612,6 @@ async def gan_status(request: Request, api_key: str = Depends(verify_api_key)):
       checkpoint     — checkpoint directory + files (when available)
       generator_mode — tier_lora / rule_based_fallback / not_loaded
     """
-    import os
-    from pathlib import Path
     from src.attacks.doom_generator import DEFAULT_CHECKPOINT_DIR
 
     checkpoint_info = {"path": str(DEFAULT_CHECKPOINT_DIR), "files": []}
@@ -1564,13 +1713,18 @@ async def predict_triton(request: Request):
 # Run
 # =============================================================================
 
-if __name__ == "__main__":
+def main():
+    """Run the production FastAPI server."""
     import uvicorn
 
     uvicorn.run(
-        "api_v2_production:app",
+        "src.api.api_v2_production:app",
         host="0.0.0.0",
         port=8000,
         workers=1,  # Use gunicorn for multi-worker in production
         log_level="info",
     )
+
+
+if __name__ == "__main__":
+    main()

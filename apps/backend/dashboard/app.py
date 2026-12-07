@@ -3,6 +3,8 @@
 Run with: streamlit run dashboard/app.py
 """
 
+import os
+
 import numpy as np
 import pandas as pd
 import plotly.express as px
@@ -40,18 +42,25 @@ st.markdown(
 
 st.sidebar.title("⚙️ Configuration")
 api_url = st.sidebar.text_input("API URL", "http://localhost:8000")
+api_key = st.sidebar.text_input(
+    "API Key",
+    os.environ.get("DOOM_API_KEY", "doom-local-dev-key"),
+    type="password",
+)
+auth_headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 auto_refresh = st.sidebar.checkbox("Auto-refresh leaderboard", value=False)
 
 st.sidebar.markdown("---")
 st.sidebar.markdown("**Model Status**")
 try:
     health = requests.get(f"{api_url}/health", timeout=5).json()
-    if health["model_loaded"]:
-        st.sidebar.success(f"✅ Model loaded (v{health['version']})")
-        st.sidebar.info(f"🖥️ GPUs: {health['cuda_devices']}")
+    is_loaded = health.get("model") == "loaded" or bool(health.get("model_loaded"))
+    if is_loaded:
+        st.sidebar.success(f"✅ Model loaded (v{health.get('version', '2.0.0')})")
+        st.sidebar.info(f"🖥️ Status: {health.get('status', 'healthy')} • Redis: {health.get('redis', 'in_memory')}")
     else:
-        st.sidebar.warning("⚠️ Model not loaded")
-except requests.exceptions.RequestException as e:
+        st.sidebar.warning("⚠️ Model in fallback mode")
+except requests.exceptions.RequestException:
     st.sidebar.error("❌ API unreachable")
 
 # ── Main Header ─────────────────────────────────────────────────────────────
@@ -107,6 +116,7 @@ with tab1:
             try:
                 response = requests.post(
                     f"{api_url}/analyze",
+                    headers=auth_headers,
                     json={
                         "text": text_input,
                         "author_id": author_id,
@@ -267,7 +277,8 @@ with tab2:
         with st.spinner("Evolving adversarial variants..."):
             try:
                 response = requests.post(
-                    f"{api_url}/attack",
+                    f"{api_url}/attack/simulate",
+                    headers=auth_headers,
                     json={
                         "text": target_text,
                         "author_id": atk_author,
@@ -349,8 +360,13 @@ with tab3:
     st.header("🏆 Leaderboard of the Damned")
 
     try:
-        response = requests.get(f"{api_url}/leaderboard?limit=50", timeout=10)
-        leaderboard = response.json()
+        response = requests.get(
+            f"{api_url}/dashboard/leaderboard?limit=50",
+            headers=auth_headers,
+            timeout=10,
+        )
+        payload = response.json()
+        leaderboard = payload.get("leaderboard", []) if isinstance(payload, dict) else payload
 
         df = pd.DataFrame(leaderboard)
 

@@ -1,0 +1,9 @@
+{
+  "seeded_at": "2026-12-07T03:53:44.003391+00:00",
+  "total_rows": 500,
+  "train_rows": 350,
+  "val_rows": 75,
+  "test_rows": 75,
+  "positive_ratio": 0.458,
+  "parquet_files": []
+}

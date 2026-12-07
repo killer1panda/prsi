@@ -1,0 +1,19 @@
+{
+  "trained_at": "2026-12-07T04:34:41.598221+00:00",
+  "device": "mps",
+  "encoder": "sentence-transformers/all-MiniLM-L6-v2",
+  "train_rows": 350,
+  "val_rows": 75,
+  "test_rows": 75,
+  "test_accuracy": 0.96,
+  "test_f1": 0.9524,
+  "test_auroc": 0.9733,
+  "best_val_acc": 0.9733,
+  "checkpoint": "models/doom_classifier_local.pt",
+  "final_epoch": {
+    "epoch": 15,
+    "train_loss": 0.3839,
+    "val_loss": 0.3742,
+    "val_acc": 0.96
+  }
+}
